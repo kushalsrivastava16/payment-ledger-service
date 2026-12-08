@@ -1,0 +1,135 @@
+# Local development.
+#   Start everything:   docker compose up --build
+#   Reset all data:     docker compose down -v
+#
+# Secrets come from a .env file next to this one (copy .env.example to .env).
+# Without a .env, the dev-only fallbacks after ":-" are used, so this still runs out of the box.
+# Never use those fallbacks on a server: docker-compose.prod.yml requires real values.
+#
+# Ports are bound to 127.0.0.1, so they're reachable from your own computer only,
+# not from other machines on your Wi-Fi.
+
+x-app-env: &app-env
+  DATABASE_URL: postgresql://ledger:${POSTGRES_PASSWORD:-ledger}@postgres:5432/ledger
+  KAFKA_BOOTSTRAP: redpanda:9092
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ledger
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ledger}
+      POSTGRES_DB: ledger
+    ports:
+      - "127.0.0.1:5433:5432"   # 5433 on your laptop, so it won't clash with a local Postgres
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+    healthcheck:
+      # -h 127.0.0.1 matters: during first-time schema setup Postgres only listens on a
+      # unix socket, so this check stays "unhealthy" until the schema is fully loaded.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ledger -d ledger"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redpanda:
+    # Kafka-compatible broker in a single lightweight container (no ZooKeeper needed).
+    image: redpandadata/redpanda:v24.2.7
+    restart: unless-stopped
+    command:
+      - redpanda
+      - start
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr=internal://redpanda:9092,external://localhost:19092
+      - --smp=1
+      - --memory=1G
+      - --mode=dev-container
+      - --default-log-level=warn
+    ports:
+      - "127.0.0.1:19092:19092"
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true' || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 15
+      start_period: 15s
+
+  console:
+    # Web UI to browse Kafka topics and messages: http://localhost:8080
+    image: redpandadata/console:v2.7.2
+    restart: unless-stopped
+    environment:
+      KAFKA_BROKERS: redpanda:9092
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      redpanda:
+        condition: service_healthy
+
+  api:
+    build: .
+    restart: unless-stopped
+    environment:
+      <<: *app-env
+      API_KEY: ${API_KEY:-dev-api-key}
+      ADMIN_API_KEY: ${ADMIN_API_KEY:-dev-admin-key}
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  outbox-relay:
+    build: .
+    command: ["python", "-m", "app.outbox_relay"]
+    environment: *app-env
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+
+  webhook-dispatcher:
+    build: .
+    command: ["python", "-m", "app.webhook_dispatcher"]
+    environment:
+      <<: *app-env
+      WEBHOOK_MAX_ATTEMPTS: "5"
+      WEBHOOK_BASE_DELAY_SECONDS: "1"
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+
+  merchant-mock:
+    build: .
+    command: ["uvicorn", "merchant_mock.main:app", "--host", "0.0.0.0", "--port", "9000"]
+    restart: unless-stopped
+    environment:
+      # Must match the secret you register with POST /webhook-endpoints.
+      WEBHOOK_SECRET: ${MERCHANT_WEBHOOK_SECRET:-dev-secret-123}
+      FAIL_RATE: "0.3"   # 30% of webhooks fail on purpose so you can watch retries
+    ports:
+      - "127.0.0.1:9000:9000"
+
+  locust:
+    # Only starts with:  docker compose --profile loadtest up locust   ->  http://localhost:8089
+    image: locustio/locust:2.31.8
+    profiles: ["loadtest"]
+    command: -f /mnt/locust/locustfile.py --host http://api:8000
+    environment:
+      API_KEY: ${API_KEY:-dev-api-key}
+    volumes:
+      - ./loadtest:/mnt/locust
+    ports:
+      - "127.0.0.1:8089:8089"
+    depends_on:
+      - api
+
+volumes:
+  pgdata:

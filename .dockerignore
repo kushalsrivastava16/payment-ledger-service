@@ -1,0 +1,9 @@
+.git
+.github
+__pycache__
+*.pyc
+.pytest_cache
+.venv
+docs
+# Secrets reach containers as environment variables; never bake them into the image.
+.env

@@ -1,0 +1,74 @@
+# Production overrides, layered on top of docker-compose.yml:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+#
+# What changes compared to local development:
+#   - Every secret is REQUIRED from .env (the ":?" syntax stops compose with an error if one is
+#     missing), so the dev fallbacks like "ledger" or "dev-api-key" can never reach a server.
+#   - No service publishes a port except Caddy. Postgres, Kafka, the console, the mock merchant
+#     and the API itself are reachable only inside Docker's private network.
+#   - Caddy terminates HTTPS for $DOMAIN (certificates from Let's Encrypt, renewed automatically)
+#     and forwards requests to the API.
+#
+# Firewall on the server: allow only 22 (SSH), 80 and 443.
+# The Kafka console still runs but has no public port. To look at it, publish it on the
+# server's 127.0.0.1 only and open an SSH tunnel from your laptop (ssh -L 8080:127.0.0.1:8080).
+
+x-app-env: &app-env
+  DATABASE_URL: postgresql://ledger:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/ledger
+  KAFKA_BOOTSTRAP: redpanda:9092
+
+services:
+  postgres:
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    ports: !reset []
+
+  redpanda:
+    ports: !reset []
+
+  console:
+    ports: !reset []
+
+  api:
+    environment:
+      <<: *app-env
+      API_KEY: ${API_KEY:?Set API_KEY in .env}
+      ADMIN_API_KEY: ${ADMIN_API_KEY:?Set ADMIN_API_KEY in .env}
+    ports: !reset []
+
+  outbox-relay:
+    environment: *app-env
+
+  webhook-dispatcher:
+    environment:
+      <<: *app-env
+      WEBHOOK_MAX_ATTEMPTS: "5"
+      WEBHOOK_BASE_DELAY_SECONDS: "1"
+
+  merchant-mock:
+    environment:
+      WEBHOOK_SECRET: ${MERCHANT_WEBHOOK_SECRET:?Set MERCHANT_WEBHOOK_SECRET in .env}
+      FAIL_RATE: "0.3"
+    ports: !reset []
+
+  caddy:
+    # Reverse proxy with automatic HTTPS. The only container reachable from the internet.
+    image: caddy:2.8.4-alpine
+    restart: unless-stopped
+    environment:
+      DOMAIN: ${DOMAIN:?Set DOMAIN in .env}
+    ports:
+      - "80:80"     # needed for the Let's Encrypt challenge and the HTTP -> HTTPS redirect
+      - "443:443"
+      - "443:443/udp"   # HTTP/3
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data       # certificates: keep this volume, or Let's Encrypt rate limits bite
+      - caddy_config:/config
+    depends_on:
+      - api
+
+volumes:
+  caddy_data:
+  caddy_config:
